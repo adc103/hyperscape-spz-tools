@@ -6,9 +6,11 @@ below the fitting error, and every caller gets its own float32 RGBA copy. The fi
 passes only read RGB, so the alpha channel comes back as zero.
 """
 import atexit
-from concurrent.futures import ProcessPoolExecutor
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import errno
 import hashlib
+from itertools import islice
 import os
 from pathlib import Path
 import shutil
@@ -34,12 +36,11 @@ def _save(path, **arrays):
 _worker = {}
 
 
-def _start_worker(model, directory):
+def _start_worker(binary, model, directory):
     """Worker setup for parallel reference renders: one kernel thread per process."""
     os.environ["HYPERSCAPE_THREADS"] = "1"
-    from fit_splats import compile_raster
-    scratch = Path(tempfile.mkdtemp(prefix="worker-", dir=directory))
-    _worker.update(model=model, directory=Path(directory), lib=compile_raster(scratch))
+    from fit_splats import load_raster
+    _worker.update(model=model, directory=Path(directory), lib=load_raster(binary))
 
 
 def _render_job(job):
@@ -106,7 +107,7 @@ class ReferenceStore:
             atexit.register(shutil.rmtree, self.directory, True)
         return self.directory
 
-    def prefetch(self, model, views):
+    def prefetch(self, binary, model, views):
         """Render missing references for (camera, size) pairs in worker processes.
 
         Each reference is independent, so this spreads the Python setup and the
@@ -125,8 +126,8 @@ class ReferenceStore:
         directory = self._directory()
         batch = len(self.paths)
         names = [(f"reference-{batch}-{i}.npz", camera, size) for i, (_, camera, size) in enumerate(jobs)]
-        with ProcessPoolExecutor(workers, initializer=_start_worker, initargs=(model, str(directory))) as pool:
-            for (key, _, _), path in zip(jobs, pool.map(_render_job, names, chunksize=4)):
+        with ProcessPoolExecutor(workers, initializer=_start_worker, initargs=(binary, model, str(directory))) as pool:
+            for (key, _, _), path in zip(jobs, pool.map(_render_job, names, chunksize=min(4, len(jobs)//workers))):
                 if path:
                     self.paths[key] = Path(path)
 
@@ -146,6 +147,26 @@ class ReferenceStore:
 
 
 REFERENCES = ReferenceStore()
+
+
+def project_views(indices, project):
+    """Prepare read-only camera projections in order with bounded memory."""
+    configured = int(os.environ.get("HYPERSCAPE_WORKERS", 0)) or os.cpu_count() or 1
+    workers = min(4, configured, len(indices))
+    if workers < 2:
+        for index in indices:
+            yield index, project(index)
+        return
+    remaining = iter(indices)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque((i, pool.submit(project, i)) for i in islice(remaining, workers))
+        for following in remaining:
+            index, ready = pending.popleft()
+            result = ready.result()
+            pending.append((following, pool.submit(project, following)))
+            yield index, result
+        for index, ready in pending:
+            yield index, ready.result()
 
 
 class ViewCache:
@@ -182,6 +203,30 @@ class ViewCache:
         self.paths[index] = path
         self.references[index] = reference
         self.bytes_written += path.stat().st_size
+
+    def training_views(self, order, steps, next_order=None):
+        """Read ahead one view while the previous view is fitting."""
+        def indices():
+            current = order
+            size = len(current)
+            for step in range(steps):
+                if step and step % size == 0 and next_order is not None:
+                    current = next_order()
+                yield current[step % size]
+
+        configured = int(os.environ.get("HYPERSCAPE_WORKERS", 0)) or os.cpu_count() or 1
+        sequence = iter(indices())
+        if configured < 2 or steps < 2:
+            for index in sequence:
+                yield self.load(index)
+            return
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.load, next(sequence))
+            for index in sequence:
+                ready = pending.result()
+                pending = pool.submit(self.load, index)
+                yield ready
+            yield pending.result()
 
     def load(self, index):
         path = self.paths.get(index)

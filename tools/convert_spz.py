@@ -8,6 +8,13 @@ import subprocess
 import tempfile
 from zipfile import BadZipFile
 
+# Camera prefetch already runs in parallel. Avoid starting another OpenBLAS
+# thread pool per process for the narrow camera projection matrices.
+if __name__ == "__main__" and not any(
+    name in os.environ for name in ("OPENBLAS_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS")
+):
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -167,12 +174,13 @@ def convert(args, scan, folder):
         if folder is not None and args.clusters is not None:
             poses = folder / "camera_poses.json"
             if poses.is_file():
-                from verify_fit import choose_strength
+                from verify_fit import ValidationViews, choose_strength
                 try:
                     visibility = read_visibility(args.clusters, len(opacity))
                     print("Checking coverage from captured viewpoints", flush=True)
-                    strength = choose_strength(model, log_size, opacity, poses, visibility, cameras)
-                    verification = (poses, visibility, cameras)
+                    views = ValidationViews(model, poses, visibility, cameras)
+                    strength = choose_strength(views, log_size, opacity)
+                    verification = views
                     log_size *= strength
                     opacity = np.clip(model[3] + strength*(opacity-model[3]),0,1)
                     print(f"Coverage fit strength: {strength:g}", flush=True)
@@ -206,7 +214,7 @@ def convert(args, scan, folder):
             if verification:
                 from verify_fit import retain_refinement
                 initial = model, log_size, opacity
-                if not retain_refinement(model, initial, refined, *verification):
+                if not retain_refinement(verification, initial, refined):
                     refined = initial
                     print("Keeping the fit that scored better on captured views", flush=True)
             model, log_size, opacity = refined

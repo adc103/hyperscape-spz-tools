@@ -7,7 +7,7 @@ from view_cache import ViewCache
 
 from convert_spz import C0, basis
 from finish_footprints import camera_model
-from fit_splats import cached_reference, compile_raster
+from fit_splats import cached_reference, conversion_raster
 from refine_splats import refine_projection, render_refined, wide_cameras
 
 
@@ -124,7 +124,7 @@ def fit_sort_order(source, fitted, log_size, opacity, cameras, width):
     teacher = camera_model(source)
     cameras = wide_cameras(cameras)
     with tempfile.TemporaryDirectory(prefix="hyperscape-sort-fit-") as scratch:
-        lib = compile_raster(scratch)
+        lib = conversion_raster()
         selected = measure_sort_effect(lib, teacher, student, cameras[::2], min(width, 416))
         if not len(selected):
             return fitted, log_size, opacity

@@ -1,8 +1,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstdint>
 #include <thread>
 #include <vector>
+#if defined(__SSE2__) && !defined(__FMA__)
+#define HYPERSCAPE_PACKED_RGB
+#include <xmmintrin.h>
+#endif
 
 // Split the image into horizontal bands and spread them over threads. A pixel is
 // only touched by its own band, so blending needs no locks. Each thread handles
@@ -77,21 +82,44 @@ static inline float column_extent(float limit, float i00, float i01, float i11) 
 struct ViewSplat {
     float x,y,xx,xy,yy,r,g,b;
 };
+struct PixelBounds {
+    int left = 0, right = -1, top = 0, bottom = -1;
+};
+
+static inline PixelBounds footprint_bounds(float x, float y, float limit,
+    float i00, float i01, float i11, int w, int h) {
+    const float ey = row_extent(limit, i00, i01, i11);
+    if (ey < 0) return {};
+    const int top = std::max(0, int(std::ceil(y-ey)));
+    const int bottom = std::min(h-1, int(std::floor(y+ey)));
+    if (top > bottom) return {};
+    const float ex = column_extent(limit, i00, i01, i11);
+    return {std::max(0, int(std::floor(x-ex))-1),
+            std::min(w-1, int(std::ceil(x+ex))+1), top, bottom};
+}
+
 struct Footprint {
-    float a,b,c,ex,ey,inv00,inv01,inv11,opacity,limit;
+    float inv00,inv01,inv11,opacity,limit;
+    PixelBounds bounds;
 };
 extern "C" void raster_fit(int count,const ViewSplat* data,const int* ids,
     int w,int h,const float* log_scale,const float* alpha,
     const float* target,float* out,float* grad_scale,float* grad_alpha) {
     std::vector<Footprint> footprints(count);
+    std::vector<int> active;
+    active.reserve(count);
     for(int i=0;i<count;i++) {
+        const float limit=reach(alpha[ids[i]],1.f/255,9);
+        if (limit < 0) continue;
         const auto& s=data[i];
         const float size=std::exp(2*log_scale[ids[i]]);
         const float a=s.xx*size+.3f,b=s.xy*size,c=s.yy*size+.3f;
         const float inv=1/(a*c-b*b);
-        const float limit=reach(alpha[ids[i]],1.f/255,9);
-        footprints[i]={a,b,c,3*std::sqrt(a),0,c*inv,-b*inv,a*inv,alpha[ids[i]],limit};
-        footprints[i].ey=row_extent(limit,footprints[i].inv00,footprints[i].inv01,footprints[i].inv11);
+        auto& f = footprints[i];
+        f = {c*inv, -b*inv, a*inv, alpha[ids[i]], limit, {}};
+        f.bounds = footprint_bounds(s.x, s.y, limit, f.inv00, f.inv01, f.inv11, w, h);
+        if (f.bounds.left <= f.bounds.right && f.bounds.top <= f.bounds.bottom)
+            active.push_back(i);
     }
     // Render front to back. Replay the same blend in the backward pass so we
     // can recover the contribution of later splats without storing pixel lists.
@@ -101,20 +129,19 @@ extern "C" void raster_fit(int count,const ViewSplat* data,const int* ids,
         prefix.resize(size_t(w)*h*4);
         for (int i=0;i<w*h;i++) prefix[i*4+3]=1;
     }
-    std::vector<float> sums(target ? size_t(threads)*count*2 : 0);
+    const size_t stride = active.size()*2;
+    std::vector<float> sums(target ? size_t(threads)*stride : 0);
     run_bands(h, threads, [&](int t, int band0, int band1) {
-        float* thread_sums = target ? sums.data()+size_t(t)*count*2 : nullptr;
+        float* thread_sums = target && stride ? sums.data()+size_t(t)*stride : nullptr;
         TileCoverage tiles;
         for(int pass=0;pass<(target?2:1);pass++) {
             tiles.reset(w,band0,band1);
-            for(int i=0;i<count;i++) {
+            for(size_t slot = 0; slot < active.size(); ++slot) {
+                const int i = active[slot];
                 const auto& f=footprints[i];const auto& s=data[i];
-                if(f.ey<0)continue;
-                const int y0=std::max(band0,int(std::ceil(s.y-f.ey))), y1=std::min(band1-1,int(std::floor(s.y+f.ey)));
-                if(y0>y1)continue;
-                const float ex=column_extent(f.limit,f.inv00,f.inv01,f.inv11);
-                const int bx0=std::max(0,int(std::floor(s.x-ex))-1), bx1=std::min(w-1,int(std::ceil(s.x+ex))+1);
-                if(bx0>bx1||!tiles.any(bx0,bx1,y0,y1))continue;
+                const auto& bounds = f.bounds;
+                const int y0 = std::max(band0, bounds.top), y1 = std::min(band1-1, bounds.bottom);
+                if (y0 > y1 || !tiles.any(bounds.left, bounds.right, y0, y1)) continue;
                 float ga=0,gs=0;
                 for(int y=y0;y<=y1;y++){int x0,x1;if(!row_span(y-s.y,s.x,f.limit,f.inv00,f.inv01,f.inv11,w,x0,x1))continue;for(int x=x0;x<=x1;x++) {
                     const int k=(y*w+x)*4;
@@ -145,37 +172,115 @@ extern "C" void raster_fit(int count,const ViewSplat* data,const int* ids,
                         gs+=weight*a*(d-.3f*(u*u+v*v));
                     }
                 }}
-                if(pass) {thread_sums[2*i]+=ga;thread_sums[2*i+1]+=gs;}
+                if(pass) {thread_sums[2*slot]+=ga;thread_sums[2*slot+1]+=gs;}
             }
         }
     });
-    if (target) {
+    if (target && stride) {
         for (int t=0;t<threads;t++) {
-            const float* thread_sums=sums.data()+size_t(t)*count*2;
-            for (int i=0;i<count;i++) {
-                grad_alpha[ids[i]]+=thread_sums[2*i];
-                grad_scale[ids[i]]+=thread_sums[2*i+1];
+            const float* thread_sums=sums.data()+size_t(t)*stride;
+            for (size_t slot = 0; slot < active.size(); ++slot) {
+                const int id = ids[active[slot]];
+                grad_alpha[id] += thread_sums[2*slot];
+                grad_scale[id] += thread_sums[2*slot+1];
             }
         }
     }
 }
 
+// After dividing by z, the opacity cutoff bounds (a*a+b*b)/(z*z).
+// Expanding that inequality in ray coordinates gives a 2D conic. Use its
+// scanline roots only to skip impossible pixels; the original per-pixel
+// arithmetic still decides coverage.
+struct RayConic {
+    double xx = 0, xy = 0, x = 0, yy = 0, y = 0, constant = 0;
+
+    RayConic(const float* splat, double left, double right, double top, double bottom) {
+        const double alpha = splat[4];
+        const double inverse_length = splat[18];
+        if (!(alpha >= .0625 && alpha <= 2 && inverse_length >= 0 && inverse_length <= 1)) return;
+        // Relax the exact opacity threshold to cover its float operations.
+        const double q = 9*(1-(1.0/255)/alpha)+1e-4;
+        if (!(1-q*inverse_length > .25)) return;
+        const double limit = q/(1-q*inverse_length);
+        const double a0 = splat[8], a1 = splat[9], a2 = splat[10];
+        const double b0 = splat[11], b1 = splat[12], b2 = splat[13];
+        const double z0 = splat[14], z1 = splat[15], z2 = splat[16];
+        const double max_x = std::max(std::abs(left), std::abs(right));
+        const double max_y = std::max(std::abs(top), std::abs(bottom));
+        const double a = std::abs(a0)*max_x + std::abs(a1)*max_y + std::abs(a2);
+        const double b = std::abs(b0)*max_x + std::abs(b1)*max_y + std::abs(b2);
+        const double z = std::abs(z0)*max_x + std::abs(z1)*max_y + std::abs(z2);
+        // A ray denominator close to zero is poorly conditioned. Keep the
+        // original traversal when the rectangle includes that singularity.
+        const double min_z = std::min(z0*left, z0*right)+std::min(z1*top, z1*bottom)+z2;
+        if (!(min_z > std::max(1e-15, 1e-5*z))) return;
+        const double scale = a*a+b*b+limit*z*z;
+        if (!(scale > 1e-20 && scale < 1e20)) return;
+        const double curvature = a0*a0+b0*b0-limit*z0*z0;
+        if (!(curvature > 1e-8*scale)) return;
+        xx = curvature;
+        xy = a0*a1+b0*b1-limit*z0*z1;
+        x = a0*a2+b0*b2-limit*z0*z2;
+        yy = a1*a1+b1*b1-limit*z1*z1;
+        y = a1*a2+b1*b2-limit*z1*z2;
+        // The scale is an absolute bound even where the affine ray evaluation
+        // cancels. The slack also covers error in the expanded polynomial.
+        constant = a2*a2+b2*b2-limit*z2*z2 - 1e-5*scale;
+    }
+
+    bool trim(const std::vector<float>& rays, double py, int& left, int& right) const {
+        if (xx == 0) return true;
+        const double half_linear = xy*py+x;
+        const double c = (yy*py+2*y)*py+constant;
+        const double disc = half_linear*half_linear-xx*c;
+        if (disc < 0) return false;
+        const double radius = std::sqrt(disc);
+        const double low = (-half_linear-radius)/xx;
+        const double high = (-half_linear+radius)/xx;
+        if (low > rays[right] || high < rays[left]) return false;
+        if (low > rays[left])
+            left = int(std::lower_bound(rays.begin()+left, rays.begin()+right+1, low)-rays.begin());
+        if (high < rays[right])
+            right = int(std::upper_bound(rays.begin()+left, rays.begin()+right+1, high)-rays.begin())-1;
+        return left <= right;
+    }
+};
+
 // RayQuadratic reference rasterization, using precomputed view-space support.
 extern "C" void draw_native_quad(int count, const float* splats, int w, int h, float focal, float* output) {
+    std::vector<float> ray_x(w), ray_y(h);
+    for (int x = 0; x < w; ++x) ray_x[x] = (x+.5f-w*.5f)/focal;
+    for (int y = 0; y < h; ++y) ray_y[y] = (y+.5f-h*.5f)/focal;
+
+    std::vector<PixelBounds> bounds(count);
+    std::vector<RayConic> conics;
+    std::vector<int> conic_index(count, -1);
+    for (int i = 0; i < count; ++i) {
+        const float* s = splats+i*19;
+        bounds[i] = {std::max(0, int(std::ceil(s[0]))), std::min(w-1, int(std::floor(s[1]))),
+                     std::max(0, int(std::ceil(s[2]))), std::min(h-1, int(std::floor(s[3])))};
+        if (bounds[i].right-bounds[i].left >= 48 && bounds[i].bottom >= bounds[i].top) {
+            conic_index[i] = int(conics.size());
+            const auto& box = bounds[i];
+            conics.emplace_back(s, ray_x[box.left], ray_x[box.right], ray_y[box.top], ray_y[box.bottom]);
+        }
+    }
     run_bands(h, thread_count(h), [&](int, int band0, int band1) {
     for (int i=0; i<count; ++i) {
-        const float* s=splats+i*19;
-        const int top=std::max(band0,(int)std::ceil(s[2]));
-        const int bottom=std::min(band1-1,(int)std::floor(s[3]));
-        if (top>bottom) continue;
-        const int left=std::max(0,(int)std::ceil(s[0]));
-        const int right=std::min(w-1,(int)std::floor(s[1]));
+        const auto& box = bounds[i];
+        const int top = std::max(band0, box.top), bottom = std::min(band1-1, box.bottom);
+        if (top > bottom || box.left > box.right) continue;
+        const float* s = splats+i*19;
         for (int y=top; y<=bottom; ++y) {
-            const float py=(y+.5f-h*.5f)/focal;
+            const float py = ray_y[y];
+            int left = box.left, right = box.right;
+            const int conic = conic_index[i];
+            if (conic >= 0 && !conics[conic].trim(ray_x, py, left, right)) continue;
             for (int x=left; x<=right; ++x) {
                 float* pixel=output+4*(y*w+x);
                 if (pixel[3]<.001f) continue;
-                const float px=(x+.5f-w*.5f)/focal;
+                const float px = ray_x[x];
                 const float a=s[8]*px+s[9]*py+s[10];
                 const float b=s[11]*px+s[12]*py+s[13];
                 const float z=s[14]*px+s[15]*py+s[16];
@@ -195,18 +300,24 @@ struct RefineSplat {
 };
 
 struct Projected {
-    float x, y, vx[3], vy[3], inv00, inv01, inv11, ex, ey, limit, rgb[3];
+    float x, y, vx[3], vy[3], inv00, inv01, inv11, limit, rgb[3];
+    PixelBounds bounds;
 };
 
 // Each parameter row contains three log-scale offsets, opacity, three position
 // offsets in local splat units, and three view-space RGB offsets.
-extern "C" void raster_refine(int count, const RefineSplat* data, int w, int h,
+template <bool coverage_only>
+static void raster_refine_impl(int count, const RefineSplat* data, int w, int h,
     const float* params, const float* target, float* out, float* gradient,
     float filter, float cutoff, float support, float clip_error) {
     std::vector<Projected> footprints(count);
+    std::vector<int> active;
+    active.reserve(count);
     for (int i = 0; i < count; ++i) {
-        const auto& splat = data[i];
         const float* p = params + 10*i;
+        const float limit = reach(p[3], cutoff, support);
+        if (limit < 0) continue;
+        const auto& splat = data[i];
         auto& projected = footprints[i];
         projected.x = splat.x;
         projected.y = splat.y;
@@ -236,91 +347,203 @@ extern "C" void raster_refine(int count, const RefineSplat* data, int w, int h,
         projected.inv00 = yy*inv;
         projected.inv01 = -xy*inv;
         projected.inv11 = xx*inv;
-        projected.limit = reach(p[3], cutoff, support);
-        projected.ex = std::sqrt(support*xx);
-        projected.ey = row_extent(projected.limit, projected.inv00, projected.inv01, projected.inv11);
+        projected.limit = limit;
+        projected.bounds = footprint_bounds(projected.x, projected.y, limit,
+            projected.inv00, projected.inv01, projected.inv11, w, h);
+        const auto& box = projected.bounds;
+        if (box.left > box.right || box.top > box.bottom) continue;
+        active.push_back(i);
         projected.rgb[0] = std::max(0.f,splat.r+p[7]);
         projected.rgb[1] = std::max(0.f,splat.g+p[8]);
         projected.rgb[2] = std::max(0.f,splat.b+p[9]);
     }
 
-    // Replay blending to recover the color behind each contribution during
-    // differentiation. Only two framebuffer-sized buffers are needed.
+    // Replay the contributors in their original order to recover the color
+    // behind each splat. A bounded cache avoids finding them a second time.
     std::vector<float> prefix;
     if (target) {
         prefix.resize(size_t(w)*h*4);
         for (int i = 0; i < w*h; ++i) prefix[i*4+3] = 1;
     }
     const int threads = thread_count(h);
-    std::vector<float> sums(target ? size_t(threads)*count*10 : 0);
+    constexpr int gradient_columns = coverage_only ? 4 : 10;
+    const size_t stride = active.size()*gradient_columns;
+    std::vector<float> sums(target ? size_t(threads)*stride : 0);
     run_bands(h, threads, [&](int t, int band0, int band1) {
-    float* thread_sums = target ? sums.data()+size_t(t)*count*10 : nullptr;
-    TileCoverage tiles;
-    for (int pass = 0; pass < (target ? 2 : 1); ++pass) {
-        tiles.reset(w, band0, band1);
-        for (int i = 0; i < count; ++i) {
-            const auto& f = footprints[i];
-            if (f.ey < 0) continue;
-            const int y0 = std::max(band0,int(std::ceil(f.y-f.ey)));
-            const int y1 = std::min(band1-1,int(std::floor(f.y+f.ey)));
-            if (y0 > y1) continue;
-            const float ex = column_extent(f.limit, f.inv00, f.inv01, f.inv11);
-            const int bx0 = std::max(0,int(std::floor(f.x-ex))-1), bx1 = std::min(w-1,int(std::ceil(f.x+ex))+1);
-            if (bx0 > bx1 || !tiles.any(bx0, bx1, y0, y1)) continue;
-            const auto& splat = data[i];
-            const float* p = params+10*i;
-            float g[10] = {};
-            for (int y = y0; y <= y1; ++y) {
-                int x0, x1;
-                if (!row_span(y-f.y, f.x, f.limit, f.inv00, f.inv01, f.inv11, w, x0, x1)) continue;
-                for (int x = x0; x <= x1; ++x) {
-                    const int k = (y*w+x)*4;
-                    float* pixel = (pass ? prefix.data() : out)+k;
-                    const float transmittance = pixel[3];
-                    if (transmittance < .001f) continue;
-                    const float dx = x-f.x, dy = y-f.y;
-                    const float u = f.inv00*dx+f.inv01*dy;
-                    const float v = f.inv01*dx+f.inv11*dy;
-                    const float d = u*dx+v*dy;
-                    if (d > support) continue;
-                    const float kernel = std::exp(-.5f*d);
-                    const float alpha = std::min(.999f,p[3]*kernel);
-                    if (alpha < cutoff) continue;
-                    const float contribution = transmittance*alpha;
-                    float opacity_gradient = 0;
-                    for (int channel = 0; channel < 3; ++channel) {
-                        pixel[channel] += contribution*f.rgb[channel];
-                        if (pass) {
-                            const float residual = std::min(out[k+channel],1.f)-target[k+channel];
-                            const float image_gradient = std::clamp(residual,-clip_error,clip_error)
-                                *(out[k+channel] > 1.f && residual > 0 ? .1f : 1.f);
-                            const float behind = (out[k+channel]-pixel[channel])/(1-alpha);
-                            opacity_gradient += image_gradient*(transmittance*f.rgb[channel]-behind);
-                            if (f.rgb[channel] > 0 || image_gradient < 0)
-                                g[7+channel] += image_gradient*contribution;
-                        }
-                    }
-                    pixel[3] *= 1-alpha;
-                    if (pixel[3] < .001f) tiles.covered(x, y);
-                    if (pass) {
-                        g[3] += opacity_gradient*kernel;
-                        for (int axis = 0; axis < 3; ++axis) {
-                            const float direction = f.vx[axis]*u+f.vy[axis]*v;
-                            g[axis] += opacity_gradient*alpha*direction*direction;
-                            g[4+axis] += opacity_gradient*alpha*(splat.jx[axis]*u+splat.jy[axis]*v);
-                        }
+        float* thread_sums = target && stride ? sums.data()+size_t(t)*stride : nullptr;
+        TileCoverage tiles;
+        struct PixelContribution { uint32_t coordinates; float kernel; };
+        struct ContributionSpan { int slot; size_t end; };
+        // Cap the pixel cache at 128 MiB across workers and 8 MiB per worker.
+        // A band that exceeds its budget uses the ordinary second raster pass.
+        const size_t worker_limit = std::min(size_t(1)<<20, (size_t(1)<<24)/threads);
+        const size_t event_limit = std::min(size_t(64)*w*(band1-band0), worker_limit);
+        std::vector<PixelContribution> events;
+        std::vector<ContributionSpan> groups;
+        bool recording = target;
+        if (recording) events.reserve(event_limit);
+
+#ifdef HYPERSCAPE_PACKED_RGB
+        // The loss depends on the completed image and the target. Compute it
+        // once per pixel, then reuse it for every contributor during replay.
+        const int band_start = band0*w*4;
+        std::vector<float> loss_gradient;
+#endif
+        auto differentiate = [&](int i, const Projected& f, int k, float u, float v,
+                                 float kernel, float alpha, float* g) {
+            float* pixel = prefix.data()+k;
+            const float transmittance = pixel[3];
+            const float contribution = transmittance*alpha;
+            float opacity_gradient = 0;
+#ifdef HYPERSCAPE_PACKED_RGB
+            const float* loss = loss_gradient.data() + k-band_start;
+            // Compute the independent RGB terms in parallel. Sum them in the
+            // original order and use packed IEEE division at float precision.
+            const __m128 rgb = _mm_setr_ps(f.rgb[0], f.rgb[1], f.rgb[2], 0.f);
+            const __m128 updated = _mm_add_ps(_mm_loadu_ps(pixel),
+                                             _mm_mul_ps(_mm_set1_ps(contribution), rgb));
+            _mm_storeu_ps(pixel, updated);
+            const __m128 behind = _mm_div_ps(_mm_sub_ps(_mm_loadu_ps(out+k), updated),
+                                              _mm_set1_ps(1-alpha));
+            const __m128 contrast = _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(transmittance), rgb), behind);
+            alignas(16) float derivatives[4];
+            _mm_store_ps(derivatives, _mm_mul_ps(_mm_loadu_ps(loss), contrast));
+            for (int c = 0; c < 3; ++c) opacity_gradient += derivatives[c];
+            if constexpr (!coverage_only) {
+                for (int c = 0; c < 3; ++c) {
+                    if (f.rgb[c] > 0 || loss[c] < 0)
+                        g[7+c] += loss[c]*contribution;
+                }
+            }
+#else
+            for (int channel = 0; channel < 3; ++channel) {
+                pixel[channel] += contribution*f.rgb[channel];
+                const float residual = std::min(out[k+channel],1.f)-target[k+channel];
+                const float image_gradient = std::clamp(residual,-clip_error,clip_error)
+                    *(out[k+channel] > 1.f && residual > 0 ? .1f : 1.f);
+                const float behind = (out[k+channel]-pixel[channel])/(1-alpha);
+                opacity_gradient += image_gradient*(transmittance*f.rgb[channel]-behind);
+                if constexpr (!coverage_only) {
+                    if (f.rgb[channel] > 0 || image_gradient < 0)
+                        g[7+channel] += image_gradient*contribution;
+                }
+            }
+#endif
+            pixel[3] *= 1-alpha;
+            g[3] += opacity_gradient*kernel;
+            for (int axis = 0; axis < 3; ++axis) {
+                const float direction = f.vx[axis]*u+f.vy[axis]*v;
+                g[axis] += opacity_gradient*alpha*direction*direction;
+                if constexpr (!coverage_only)
+                    g[4+axis] += opacity_gradient*alpha*(data[i].jx[axis]*u+data[i].jy[axis]*v);
+            }
+        };
+        for (int pass = 0; pass < (target ? 2 : 1); ++pass) {
+#ifdef HYPERSCAPE_PACKED_RGB
+            if (pass) {
+                const int band_end = band1*w*4;
+                loss_gradient.resize(band_end-band_start);
+                for (int k = band_start; k < band_end; k += 4) {
+                    for (int c = 0; c < 3; ++c) {
+                        const float residual = std::min(out[k+c],1.f)-target[k+c];
+                        loss_gradient[k-band_start+c] = std::clamp(residual,-clip_error,clip_error)
+                            *(out[k+c] > 1.f && residual > 0 ? .1f : 1.f);
                     }
                 }
             }
-            if (pass) for (int j = 0; j < 10; ++j) thread_sums[10*i+j] += g[j];
+#endif
+            if (pass && recording) {
+                size_t first = 0;
+                for (const auto& group : groups) {
+                    const int i = active[group.slot];
+                    const auto& f = footprints[i];
+                    float g[10] = {};
+                    for (; first < group.end; ++first) {
+                        const auto& event = events[first];
+                        const int x = int(event.coordinates & 65535), y = int(event.coordinates >> 16);
+                        const float dx = x-f.x, dy = y-f.y;
+                        const float u = f.inv00*dx+f.inv01*dy;
+                        const float v = f.inv01*dx+f.inv11*dy;
+                        const float alpha = std::min(.999f,params[10*i+3]*event.kernel);
+                        differentiate(i, f, (y*w+x)*4, u, v, event.kernel, alpha, g);
+                    }
+                    for (int j = 0; j < gradient_columns; ++j)
+                        thread_sums[gradient_columns*group.slot+j] += g[j];
+                }
+                break;
+            }
+            tiles.reset(w, band0, band1);
+            for (size_t slot = 0; slot < active.size(); ++slot) {
+                const int i = active[slot];
+                const auto& f = footprints[i];
+                const auto& bounds = f.bounds;
+                const int y0 = std::max(band0, bounds.top), y1 = std::min(band1-1, bounds.bottom);
+                if (y0 > y1 || !tiles.any(bounds.left, bounds.right, y0, y1)) continue;
+                const float* p = params+10*i;
+                float g[10] = {};
+                for (int y = y0; y <= y1; ++y) {
+                    int x0, x1;
+                    if (!row_span(y-f.y, f.x, f.limit, f.inv00, f.inv01, f.inv11, w, x0, x1)) continue;
+                    for (int x = x0; x <= x1; ++x) {
+                        const int k = (y*w+x)*4;
+                        float* pixel = (pass ? prefix.data() : out)+k;
+                        const float transmittance = pixel[3];
+                        if (transmittance < .001f) continue;
+                        const float dx = x-f.x, dy = y-f.y;
+                        const float u = f.inv00*dx+f.inv01*dy;
+                        const float v = f.inv01*dx+f.inv11*dy;
+                        const float d = u*dx+v*dy;
+                        if (d > support) continue;
+                        const float kernel = std::exp(-.5f*d);
+                        const float alpha = std::min(.999f,p[3]*kernel);
+                        if (alpha < cutoff) continue;
+                        if (pass) {
+                            differentiate(i, f, k, u, v, kernel, alpha, g);
+                        } else {
+                            const float contribution = transmittance*alpha;
+                            for (int c = 0; c < 3; ++c) pixel[c] += contribution*f.rgb[c];
+                            pixel[3] *= 1-alpha;
+                            if (recording && events.size() < event_limit)
+                                events.push_back({(uint32_t(y)<<16)|uint32_t(x), kernel});
+                            else if (recording)
+                                recording = false;
+                        }
+                        if (pixel[3] < .001f) tiles.covered(x, y);
+                    }
+                }
+                if (!pass && recording && events.size() != (groups.empty() ? 0 : groups.back().end))
+                    groups.push_back({int(slot), events.size()});
+                if (pass)
+                    for (int j = 0; j < gradient_columns; ++j)
+                        thread_sums[gradient_columns*slot+j] += g[j];
+            }
         }
-    }
     });
     if (target) {
         std::fill(gradient, gradient+size_t(count)*10, 0.f);
-        for (int t = 0; t < threads; ++t) {
-            const float* thread_sums = sums.data()+size_t(t)*count*10;
-            for (size_t j = 0; j < size_t(count)*10; ++j) gradient[j] += thread_sums[j];
+        if (stride) {
+            for (int t = 0; t < threads; ++t) {
+                const float* thread_sums = sums.data()+size_t(t)*stride;
+                for (size_t slot = 0; slot < active.size(); ++slot) {
+                    float* row = gradient+size_t(active[slot])*10;
+                    for (int j = 0; j < gradient_columns; ++j)
+                        row[j] += thread_sums[gradient_columns*slot+j];
+                }
+            }
         }
     }
+}
+
+extern "C" void raster_refine(int count, const RefineSplat* data, int w, int h,
+    const float* params, const float* target, float* out, float* gradient,
+    float filter, float cutoff, float support, float clip_error) {
+    raster_refine_impl<false>(count, data, w, h, params, target, out, gradient,
+                             filter, cutoff, support, clip_error);
+}
+
+extern "C" void raster_coverage(int count, const RefineSplat* data, int w, int h,
+    const float* params, const float* target, float* out, float* gradient,
+    float filter, float cutoff, float support, float clip_error) {
+    raster_refine_impl<true>(count, data, w, h, params, target, out, gradient,
+                            filter, cutoff, support, clip_error);
 }
