@@ -55,6 +55,11 @@ def load_raster(binary):
     lib.raster_refine.restype = None
     lib.raster_coverage.argtypes = lib.raster_refine.argtypes
     lib.raster_coverage.restype = None
+    lib.reference_bounds.argtypes = [ct.c_int, DOUBLE, DOUBLE, ct.c_int, ct.c_int,
+                                     ct.c_double, DOUBLE, DOUBLE]
+    lib.reference_bounds.restype = ct.c_int
+    lib.reference_adjugate.argtypes = [ct.c_int, DOUBLE, DOUBLE, DOUBLE]
+    lib.reference_adjugate.restype = None
     lib.update_refinement.argtypes = [
         ct.c_int, INT, FLOAT, FLOAT, ct.c_int, FLOAT, FLOAT, FLOAT, FLOAT,
         FLOAT, FLOAT, FLOAT, INT, DOUBLE, DOUBLE, FLOAT, DOUBLE, ct.c_double,
@@ -198,7 +203,7 @@ def depth_fade(opacity, depth):
     return opacity*(1-np.where(fade, np.clip((depth-5)/4, 0, 1), 0))
 
 
-def prepare_reference(model, cam, size, *, raster_only=False):
+def prepare_reference(model, cam, size, *, raster_only=False, geometry_kernel=None):
     positions, scales, rotations, alpha, dc, sh = model
     w,h=size
     eye=cam[:3]
@@ -251,13 +256,20 @@ def prepare_reference(model, cam, size, *, raster_only=False):
 
     T = np.concatenate((tangent, center[:, :, None]), axis=-1).astype('f2').astype('f8')
     support=np.sqrt(k*c_sq/(c_sq-k))
-    corners=T[:,:,2,None]+(T[:,:,:2]@np.array([[-1.,-1.,1.,1.],[-1.,1.,-1.,1.]]))*support[:,None,None]
-    front=np.all(corners[:,2,:]>0,axis=1)
-    pixels=focal*corners[:,:2,:]/np.maximum(corners[:,2,None,:],1e-6)+np.array([w/2,h/2])[None,:,None]-.5
-    low=np.where(front[:,None],np.min(pixels,axis=-1),0)
-    high=np.where(front[:,None],np.max(pixels,axis=-1),np.array([w-1,h-1]))
-    low=np.clip(low,-2e4,2e4)
-    high=np.clip(high,-2e4,2e4)
+    bounds_ready = False
+    if geometry_kernel is not None:
+        T = np.ascontiguousarray(T)
+        low = np.empty((len(T),2), dtype="f8")
+        high = np.empty_like(low)
+        bounds_ready = geometry_kernel.reference_bounds(len(T),T,support,w,h,focal,low,high)
+    if not bounds_ready:
+        corners=T[:,:,2,None]+(T[:,:,:2]@np.array([[-1.,-1.,1.,1.],[-1.,1.,-1.,1.]]))*support[:,None,None]
+        front=np.all(corners[:,2,:]>0,axis=1)
+        pixels=focal*corners[:,:2,:]/np.maximum(corners[:,2,None,:],1e-6)+np.array([w/2,h/2])[None,:,None]-.5
+        low=np.where(front[:,None],np.min(pixels,axis=-1),0)
+        high=np.where(front[:,None],np.max(pixels,axis=-1),np.array([w-1,h-1]))
+        low=np.clip(low,-2e4,2e4)
+        high=np.clip(high,-2e4,2e4)
 
     if raster_only:
         # The rasterizer consumes float32 bounds. Discard rows that could never
@@ -273,9 +285,14 @@ def prepare_reference(model, cam, size, *, raster_only=False):
     # The three cross products are the rows of the adjugate. Keep the pivoted
     # solver where the determinant can be small relative to the column norms.
     col0, col1, col2 = T.transpose(2, 0, 1)
-    adjugate = np.stack((np.cross(col1, col2), np.cross(col2, col0), np.cross(col0, col1)), axis=1)
+    if bounds_ready:
+        adjugate = np.empty_like(T)
+        determinant_scale = np.empty(len(T), dtype="f8")
+        geometry_kernel.reference_adjugate(len(T),T,adjugate,determinant_scale)
+    else:
+        adjugate = np.stack((np.cross(col1, col2), np.cross(col2, col0), np.cross(col0, col1)), axis=1)
+        determinant_scale = np.prod(np.max(np.abs(T), axis=1), axis=1)
     determinant = np.einsum("ni,ni->n", col0, adjugate[:, 0])
-    determinant_scale = np.prod(np.max(np.abs(T), axis=1), axis=1)
     unstable = (np.abs(determinant) <= 1e-10 * determinant_scale) | ~np.isfinite(determinant)
     determinant[unstable] = np.linalg.det(T[unstable])
     nonsingular = determinant != 0
@@ -296,7 +313,7 @@ def prepare_reference(model, cam, size, *, raster_only=False):
 
 
 def render_reference(lib, model, cam, size):
-    packed,_,focal=prepare_reference(model,cam,size,raster_only=True)
+    packed,_,focal=prepare_reference(model,cam,size,raster_only=True,geometry_kernel=lib)
     w,h=size
     image=np.zeros((h,w,4),dtype='f4');image[:,:,3]=1
     lib.draw_native_quad(len(packed),packed,w,h,focal,image)
