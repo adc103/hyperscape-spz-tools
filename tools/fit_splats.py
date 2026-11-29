@@ -250,17 +250,6 @@ def prepare_reference(model, cam, size, *, raster_only=False):
     tangent = tangent @ axes2
 
     T = np.concatenate((tangent, center[:, :, None]), axis=-1).astype('f2').astype('f8')
-    # The three cross products are the rows of the adjugate. Keep the pivoted
-    # solver where the determinant can be small relative to the column norms.
-    col0, col1, col2 = T.transpose(2, 0, 1)
-    adjugate = np.stack((np.cross(col1, col2), np.cross(col2, col0), np.cross(col0, col1)), axis=1)
-    determinant = np.einsum("ni,ni->n", col0, adjugate[:, 0])
-    determinant_scale = np.prod(np.max(np.abs(T), axis=1), axis=1)
-    unstable = (np.abs(determinant) <= 1e-10 * determinant_scale) | ~np.isfinite(determinant)
-    determinant[unstable] = np.linalg.det(T[unstable])
-    nonsingular = determinant != 0
-    loc, T, c_sq, k, opacity, adjugate, determinant, unstable = (
-        arr[nonsingular] for arr in (loc, T, c_sq, k, opacity, adjugate, determinant, unstable))
     support=np.sqrt(k*c_sq/(c_sq-k))
     corners=T[:,:,2,None]+(T[:,:,:2]@np.array([[-1.,-1.,1.,1.],[-1.,1.,-1.,1.]]))*support[:,None,None]
     front=np.all(corners[:,2,:]>0,axis=1)
@@ -276,8 +265,23 @@ def prepare_reference(model, cam, size, *, raster_only=False):
         lo = low.astype("f4")
         hi = high.astype("f4")
         outside = (lo[:, 0] > w-1) | (hi[:, 0] < 0) | (lo[:, 1] > h-1) | (hi[:, 1] < 0)
-        loc, low, high, opacity, adjugate, determinant, unstable, T, support, c_sq = (
-            array[~outside] for array in (loc, low, high, opacity, adjugate, determinant, unstable, T, support, c_sq))
+        if np.any(outside):
+            keep = ~outside
+            loc, low, high, opacity, T, support, c_sq = (
+                array[keep] for array in (loc, low, high, opacity, T, support, c_sq))
+
+    # The three cross products are the rows of the adjugate. Keep the pivoted
+    # solver where the determinant can be small relative to the column norms.
+    col0, col1, col2 = T.transpose(2, 0, 1)
+    adjugate = np.stack((np.cross(col1, col2), np.cross(col2, col0), np.cross(col0, col1)), axis=1)
+    determinant = np.einsum("ni,ni->n", col0, adjugate[:, 0])
+    determinant_scale = np.prod(np.max(np.abs(T), axis=1), axis=1)
+    unstable = (np.abs(determinant) <= 1e-10 * determinant_scale) | ~np.isfinite(determinant)
+    determinant[unstable] = np.linalg.det(T[unstable])
+    nonsingular = determinant != 0
+    if not np.all(nonsingular):
+        loc, T, c_sq, opacity, adjugate, determinant, unstable, low, high, support = (
+            arr[nonsingular] for arr in (loc, T, c_sq, opacity, adjugate, determinant, unstable, low, high, support))
     inverse = adjugate / determinant[:, None, None]
     inverse[unstable] = np.linalg.inv(T[unstable])
 
