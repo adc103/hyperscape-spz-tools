@@ -80,3 +80,60 @@ extern "C" void update_footprints(int count, const int* ids, const float* gradie
         params[4*id+3] = std::clamp(params[4*id+3], 0.f, 1.f);
     });
 }
+
+// Called with the half-rounded tangent and center columns. Keep the order of
+// the double-precision operations used by the NumPy reference projection.
+extern "C" int reference_bounds(int count, const double* matrices, const double* support,
+    int width, int height, double focal, double* low, double* high) {
+    constexpr int sign_x[] = {-1, -1, 1, 1};
+    constexpr int sign_y[] = {-1, 1, -1, 1};
+    for (int i = 0; i < count; ++i) {
+        const double* matrix = matrices + 9*i;
+        if (!std::isfinite(support[i])) return 0;
+        for (int j = 0; j < 9; ++j)
+            if (!std::isfinite(matrix[j])) return 0;
+        double depth[4];
+        bool in_front = true;
+        for (int j = 0; j < 4; ++j) {
+            depth[j] = matrix[8] + (sign_x[j]*matrix[6] + sign_y[j]*matrix[7])*support[i];
+            in_front &= depth[j]>0;
+        }
+        const int dims[] = {width, height};
+        for (int axis = 0; axis < 2; ++axis) {
+            const int offset = 3*axis;
+            double lower = 0, upper = dims[axis]-1;
+            if (in_front) {
+                for (int j = 0; j < 4; ++j) {
+                    const double coordinate = matrix[offset+2] +
+                        (sign_x[j]*matrix[offset] + sign_y[j]*matrix[offset+1])*support[i];
+                    const double pixel = (focal*coordinate/std::max(depth[j],1e-6)
+                                          + .5*dims[axis]) - .5;
+                    if (!std::isfinite(pixel)) return 0;
+                    // NumPy's min/max return the last value on equal zeros.
+                    if (j==0 || pixel<=lower) lower=pixel;
+                    if (j==0 || pixel>=upper) upper=pixel;
+                }
+            }
+            low[2*i+axis] = std::clamp(lower,-2e4,2e4);
+            high[2*i+axis] = std::clamp(upper,-2e4,2e4);
+        }
+    }
+    return 1;
+}
+
+extern "C" void reference_adjugate(int count, const double* matrices,
+    double* adjugate, double* scale) {
+    for (int i = 0; i < count; ++i) {
+        const double* matrix = matrices + 9*i;
+        double* result = adjugate + 9*i;
+        double largest[3];
+        for (int j = 0; j < 3; ++j) {
+            const int a = (j+1)%3, b = (j+2)%3;
+            result[3*j] = matrix[3+a]*matrix[6+b]-matrix[6+a]*matrix[3+b];
+            result[3*j+1] = matrix[6+a]*matrix[b]-matrix[a]*matrix[6+b];
+            result[3*j+2] = matrix[a]*matrix[3+b]-matrix[3+a]*matrix[b];
+            largest[j] = std::max({std::abs(matrix[j]),std::abs(matrix[3+j]),std::abs(matrix[6+j])});
+        }
+        scale[i] = largest[0]*largest[1]*largest[2];
+    }
+}
