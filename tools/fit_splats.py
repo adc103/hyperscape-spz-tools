@@ -1,5 +1,6 @@
 """Fit standard splats to RayQuadratic views using a CPU rasterizer."""
 import ctypes as ct
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -9,21 +10,39 @@ import tempfile
 
 import numpy as np
 
-from view_cache import ViewCache
+from view_cache import ViewCache, project_views
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from convert_spz import C0, basis
 
 FLOAT = np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS")
+DOUBLE = np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS")
 INT = np.ctypeslib.ndpointer(np.int32, flags="C_CONTIGUOUS")
 
 
 def compile_raster(directory):
     source = Path(__file__).with_name("splat_fit.cpp")
-    binary = Path(directory) / "splat_fit.so"
+    binary = Path(directory).resolve() / "splat_fit.so"
     compiler = shlex.split(os.environ.get("CXX", "c++"))
-    subprocess.run([*compiler, "-std=c++17", "-O3", "-shared", "-fPIC", "-pthread", str(source), "-o", str(binary)], check=True)
+    optimizer = binary.with_name("splat_optimize.o")
+    subprocess.run([*compiler, "-std=c++17", "-O3", "-fPIC", "-pthread", "-ffp-contract=off", "-c",
+                    str(source.with_name("splat_optimize.cpp")), "-o", str(optimizer)], check=True)
+    subprocess.run([*compiler, "-std=c++17", "-O3", "-shared", "-fPIC", "-pthread",
+                    str(source), str(optimizer), "-o", str(binary)], check=True)
+    return load_raster(binary)
+
+
+@lru_cache(maxsize=1)
+def conversion_raster():
+    """Build one rasterizer for all stages and prefetch workers in this process."""
+    directory = tempfile.TemporaryDirectory(prefix="hyperscape-raster-")
+    lib = compile_raster(directory.name)
+    lib._temporary_directory = directory
+    return lib
+
+
+def load_raster(binary):
     lib = ct.CDLL(str(binary))
     lib.draw_native_quad.argtypes = [ct.c_int, FLOAT, ct.c_int, ct.c_int, ct.c_float, FLOAT]
     lib.draw_native_quad.restype = None
@@ -34,6 +53,18 @@ def compile_raster(directory):
         ct.c_float, ct.c_float, ct.c_float, ct.c_float,
     ]
     lib.raster_refine.restype = None
+    lib.raster_coverage.argtypes = lib.raster_refine.argtypes
+    lib.raster_coverage.restype = None
+    lib.update_refinement.argtypes = [
+        ct.c_int, INT, FLOAT, FLOAT, ct.c_int, FLOAT, FLOAT, FLOAT, FLOAT,
+        FLOAT, FLOAT, FLOAT, INT, DOUBLE, DOUBLE, FLOAT, DOUBLE, ct.c_double,
+    ]
+    lib.update_refinement.restype = None
+    lib.update_footprints.argtypes = [
+        ct.c_int, INT, FLOAT, FLOAT, FLOAT, FLOAT, FLOAT, INT, DOUBLE, DOUBLE,
+        FLOAT, FLOAT, ct.c_double,
+    ]
+    lib.update_footprints.restype = None
     return lib
 
 
@@ -167,7 +198,7 @@ def depth_fade(opacity, depth):
     return opacity*(1-np.where(fade, np.clip((depth-5)/4, 0, 1), 0))
 
 
-def prepare_reference(model, cam, size):
+def prepare_reference(model, cam, size, *, raster_only=False):
     positions, scales, rotations, alpha, dc, sh = model
     w,h=size
     eye=cam[:3]
@@ -180,13 +211,22 @@ def prepare_reference(model, cam, size):
     direction=positions-eye
     p=direction@axes
     loc=np.flatnonzero((p[:,2]>.12)&(p[:,2]<80)&(np.abs(p[:,0])<p[:,2]*1.6)&(np.abs(p[:,1])<p[:,2]))
-    loc=loc[np.argsort(np.linalg.norm(p[loc],axis=1),kind="stable")]
     center=p[loc]
     rotation=axes.T@rotations[loc]
     scale=np.exp(scales[loc])
     focal=w/(2*np.tan(np.deg2rad(cam[5])/2))
     original_whitened_center=np.einsum('nji,nj->ni',rotation,center)
     filtered,whitened,magnitude,compensated=mip_filter(alpha[loc],original_whitened_center,scale,focal)
+
+    # The shader uses half-precision length and opacity before the depth fade.
+    c=np.minimum(magnitude,65504).astype('f2').astype('f8')
+    c_sq=c*c
+    half_opacity=compensated.astype('f2').astype('f8')
+    k=9-2*(4.5/255)/np.maximum(half_opacity,1e-10)
+    opacity=depth_fade(half_opacity,center[:,2])
+    valid=(half_opacity>=.0625)&(k>0)&(c_sq>k)&(opacity>=.0625)
+    loc,center,rotation,filtered,whitened,magnitude,c_sq,k,opacity=(
+        arr[valid] for arr in (loc,center,rotation,filtered,whitened,magnitude,c_sq,k,opacity))
 
     # Build the tangent basis in the same whitened space as precomputeRayGS.
     normal=whitened/magnitude[:,None]
@@ -197,21 +237,30 @@ def prepare_reference(model, cam, size):
     basis_vectors[:,:2,:]-=np.eye(2)
     basis_vectors[:,:,0]*=sign[:,None]
     tangent=(rotation*filtered[:,None,:])@basis_vectors
-    _,axes2=np.linalg.eigh(tangent.transpose(0,2,1)@tangent)
-    tangent=tangent@axes2
+    gram = tangent.transpose(0, 2, 1) @ tangent
+    diagonal = gram[:, 0, 0] - gram[:, 1, 1]
+    off_diagonal = 2 * gram[:, 0, 1]
+    # The half-angle diagonalizes a symmetric 2×2 matrix. Flipping an
+    # eigenvector's sign leaves both the quad and its opacity unchanged.
+    angle = .5 * np.arctan2(off_diagonal, diagonal)
+    cosine, sine = np.cos(angle), np.sin(angle)
+    axes2 = np.stack((-sine, cosine, cosine, sine), axis=1).reshape(-1, 2, 2)
+    nearly_circular = np.hypot(diagonal, off_diagonal) <= 1e-10 * np.maximum(gram[:, 0, 0], gram[:, 1, 1])
+    axes2[nearly_circular] = np.linalg.eigh(gram[nearly_circular])[1]
+    tangent = tangent @ axes2
 
-    # The shader stores T and the whitened center length in FP16.
-    T=np.concatenate((tangent,center[:,:,None]),axis=-1).astype('f2').astype('f8')
-    c=np.minimum(magnitude,65504).astype('f2').astype('f8')
-    c_sq=c*c
-    # The vertex stage builds the quad before applying the alpha fade.
-    half_opacity=compensated.astype('f2').astype('f8')
-    k=9-2*(4.5/255)/np.maximum(half_opacity,1e-10)
-    valid=(half_opacity>=.0625)&(k>0)&(c_sq>k)
-    loc,center,T,c_sq,k,half_opacity=(arr[valid] for arr in (loc,center,T,c_sq,k,half_opacity))
-    opacity=depth_fade(half_opacity,center[:,2])
-    valid=(opacity>=.0625)&(np.linalg.det(T)!=0)
-    loc,center,T,c_sq,k,opacity=(arr[valid] for arr in (loc,center,T,c_sq,k,opacity))
+    T = np.concatenate((tangent, center[:, :, None]), axis=-1).astype('f2').astype('f8')
+    # The three cross products are the rows of the adjugate. Keep the pivoted
+    # solver where the determinant can be small relative to the column norms.
+    col0, col1, col2 = T.transpose(2, 0, 1)
+    adjugate = np.stack((np.cross(col1, col2), np.cross(col2, col0), np.cross(col0, col1)), axis=1)
+    determinant = np.einsum("ni,ni->n", col0, adjugate[:, 0])
+    determinant_scale = np.prod(np.max(np.abs(T), axis=1), axis=1)
+    unstable = (np.abs(determinant) <= 1e-10 * determinant_scale) | ~np.isfinite(determinant)
+    determinant[unstable] = np.linalg.det(T[unstable])
+    nonsingular = determinant != 0
+    loc, T, c_sq, k, opacity, adjugate, determinant, unstable = (
+        arr[nonsingular] for arr in (loc, T, c_sq, k, opacity, adjugate, determinant, unstable))
     support=np.sqrt(k*c_sq/(c_sq-k))
     corners=T[:,:,2,None]+(T[:,:,:2]@np.array([[-1.,-1.,1.,1.],[-1.,1.,-1.,1.]]))*support[:,None,None]
     front=np.all(corners[:,2,:]>0,axis=1)
@@ -221,16 +270,29 @@ def prepare_reference(model, cam, size):
     low=np.clip(low,-2e4,2e4)
     high=np.clip(high,-2e4,2e4)
 
+    if raster_only:
+        # The rasterizer consumes float32 bounds. Discard rows that could never
+        # reach an integer pixel, using those same rounded coordinates.
+        lo = low.astype("f4")
+        hi = high.astype("f4")
+        outside = (lo[:, 0] > w-1) | (hi[:, 0] < 0) | (lo[:, 1] > h-1) | (hi[:, 1] < 0)
+        loc, low, high, opacity, adjugate, determinant, unstable, T, support, c_sq = (
+            array[~outside] for array in (loc, low, high, opacity, adjugate, determinant, unstable, T, support, c_sq))
+    inverse = adjugate / determinant[:, None, None]
+    inverse[unstable] = np.linalg.inv(T[unstable])
+
     d=direction[loc]
     functions=basis(d/np.linalg.norm(d,axis=1,keepdims=True))[:, :sh.shape[2]]
     rgb=np.maximum(dc[loc]*C0+.5+np.einsum('nck,nk->nc',sh[loc],functions),0)
     rgb=rgb.astype('f2').astype('f4')
-    packed=np.ascontiguousarray(np.column_stack((low[:,0],high[:,0],low[:,1],high[:,1],opacity,rgb,np.linalg.inv(T).reshape(-1,9),support,1/c_sq)),dtype='f4')
-    return packed,loc,focal
+    packed=np.ascontiguousarray(np.column_stack((low[:,0],high[:,0],low[:,1],high[:,1],opacity,rgb,inverse.reshape(-1,9),support,1/c_sq)),dtype='f4')
+    # Compositing still needs the original stable distance order.
+    order = np.argsort(np.linalg.norm(p[loc], axis=1), kind="stable")
+    return packed[order], loc[order], focal
 
 
 def render_reference(lib, model, cam, size):
-    packed,_,focal=prepare_reference(model,cam,size)
+    packed,_,focal=prepare_reference(model,cam,size,raster_only=True)
     w,h=size
     image=np.zeros((h,w,4),dtype='f4');image[:,:,3]=1
     lib.draw_native_quad(len(packed),packed,w,h,focal,image)
@@ -244,10 +306,10 @@ def cached_reference(lib, model, cam, size):
     return REFERENCES.get(lib, model, cam, size, render_reference)
 
 
-def prefetch_references(model, views):
+def prefetch_references(lib, model, views):
     """Render the references a pass will need, in parallel, before it starts."""
     from view_cache import REFERENCES
-    REFERENCES.prefetch(model, views)
+    REFERENCES.prefetch(lib._name, model, views)
 
 def prepare_projection(model, cam, w, h):
     positions, scales, rotations, _, dc, sh = model
@@ -293,18 +355,20 @@ def fit(model, cameras, steps, width):
     model = positions, scales, Rotation.from_quat(quats).as_matrix().astype("f4"), alpha, dc, sh
     height = round(width*9/16)
     with tempfile.TemporaryDirectory(prefix="hyperscape-fit-") as scratch:
-        lib = compile_raster(scratch)
-        prefetch_references(model, [(camera, (width, height)) for camera in cameras])
-        def prepare_view(index):
-            camera = cameras[index]
-            data, ids = prepare(model, camera, width, height)
-            target = cached_reference(lib, model, camera, (width, height))
+        lib = conversion_raster()
+        prefetch_references(lib, model, [(camera, (width, height)) for camera in cameras])
+        def project_view(index):
+            return prepare(model, cameras[index], width, height)
+
+        def prepare_view(index, projection=None):
+            data, ids = project_view(index) if projection is None else projection
+            target = cached_reference(lib, model, cameras[index], (width, height))
             return dict(data=data, ids=ids, target=target)
 
         cache = ViewCache(scratch, prepare_view)
         prepared = []
-        for i in range(len(cameras)):
-            view = prepare_view(i)
+        for i, projection in project_views(range(len(cameras)), project_view):
+            view = prepare_view(i, projection)
             if view["ids"].size and np.any(view["target"][:, :, :3]):
                 cache.store(i, view)
                 prepared.append(i)
@@ -316,8 +380,7 @@ def fit(model, cameras, steps, width):
         opacity = alpha.copy()
         gs,ga = np.zeros_like(alpha),np.zeros_like(alpha)
         state = [(np.zeros_like(alpha),np.zeros_like(alpha)) for _ in range(2)]
-        for step in range(steps):
-            data = cache.load(view_order[step % len(view_order)])
+        for step, data in enumerate(cache.training_views(view_order, steps)):
             gs.fill(0)
             ga.fill(0)
             render(lib,data["data"],data["ids"],width,height,log_size,opacity,data["target"],gs,ga)

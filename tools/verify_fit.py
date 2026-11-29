@@ -1,18 +1,16 @@
 """Check portable splat coverage from real captured viewpoints."""
-import tempfile
-
 import numpy as np
 
 from export_bundle import capture_pose_cameras
 from finish_footprints import camera_model
-from fit_splats import compile_raster, prepare_reference
+from fit_splats import conversion_raster, prepare_reference
 from fit_sort_order import distance_order
 from refine_splats import refine_projection, render_refined
 
 
 def source_images(lib, model, camera, size, visibility):
     width, height = size
-    data, ids, focal = prepare_reference(model, camera, size)
+    data, ids, focal = prepare_reference(model, camera, size, raster_only=True)
     variants = [data]
     if visibility is not None:
         views, masks = visibility
@@ -45,35 +43,53 @@ def mean_groups(rows):
     return np.concatenate([np.mean(bucket,axis=0) for bucket in rows if bucket],axis=1)
 
 
-def choose_strength(source, log_size, opacity, poses_file, visibility=None, cluster_cameras=None):
-    cameras, split = validation_views(poses_file, cluster_cameras)
-    source = camera_model(source)
+class ValidationViews:
+    """Keep full-precision reference renders for both checks of one conversion."""
+
+    size = (448, 252)
+
+    def __init__(self, source, poses_file, visibility, cluster_cameras):
+        self.cameras, self.split = validation_views(poses_file, cluster_cameras)
+        self.source = camera_model(source)
+        self.visibility = visibility
+        self.targets = {}
+
+    def render(self, lib):
+        expected = 1 if self.visibility is None else 2
+        for i, camera in enumerate(self.cameras):
+            if i not in self.targets:
+                targets = source_images(lib, self.source, camera, self.size, self.visibility)
+                self.targets[i] = targets if len(targets) == expected else None
+            targets = self.targets[i]
+            if targets is not None:
+                yield i >= self.split, camera, targets
+
+
+def choose_strength(views, log_size, opacity):
+    source = views.source
     variants = (1., .8, 1.15)
-    width, height = 448, 252
+    width, height = views.size
     errors = ([], [])
-    with tempfile.TemporaryDirectory(prefix="hyperscape-verify-") as scratch:
-        lib = compile_raster(scratch)
-        for i, camera in enumerate(cameras):
-            targets = source_images(lib, source, camera, (width,height), visibility)
-            if not targets:
-                continue
-            data, ids, _ = refine_projection(source, camera, width, height)
-            order = distance_order(source[0], ids, camera)
-            params = np.zeros((len(ids),10),dtype="f4")
-            original = source[3][ids]
-            row = []
-            for factor in variants:
-                params[:, :3] = factor * log_size[ids, None]
-                params[:, 3] = np.clip(original + factor*(opacity[ids]-original),0,1)
-                scores = []
-                for geometry, values in ((data, params),(data[order], params[order])):
-                    out,_ = render_refined(lib, geometry, values, width, height)
-                    rgb = np.minimum(out[:, :, :3],1)
-                    scores.extend(np.mean((rgb-target)**2) for target in targets)
-                row.append(scores)
-            # Keep constant columns if a particular masked frame sees no geometry.
-            if len(targets) == (1 if visibility is None else 2):
-                errors[i >= split].append(row)
+    lib = conversion_raster()
+    for bucket, camera, targets in views.render(lib):
+        data, ids, _ = refine_projection(source, camera, width, height)
+        order = distance_order(source[0], ids, camera)
+        radial = data[order]
+        params = np.zeros((len(ids),10),dtype="f4")
+        original = source[3][ids]
+        sizes = log_size[ids, None]
+        alpha_delta = opacity[ids]-original
+        row = []
+        for factor in variants:
+            params[:, :3] = factor * sizes
+            params[:, 3] = np.clip(original + factor*alpha_delta,0,1)
+            scores = []
+            for geometry, values in ((data, params),(radial, params[order])):
+                out,_ = render_refined(lib, geometry, values, width, height)
+                rgb = np.minimum(out[:, :, :3],1)
+                scores.extend(np.mean((rgb-target)**2) for target in targets)
+            row.append(scores)
+        errors[bucket].append(row)
     if not any(errors):
         return 1.
     scores = mean_groups(errors)
@@ -95,36 +111,30 @@ def patch_error(error):
     return np.partition(flat, -tail)[-tail:].mean()
 
 
-def retain_refinement(source, initial, refined, poses_file, visibility, cluster_cameras=None):
+def retain_refinement(views, initial, refined):
     """Reject a refinement that regresses at recorded capture viewpoints."""
-    cameras, split = validation_views(poses_file, cluster_cameras)
-    teacher = camera_model(source)
     models = []
     for (xyz,sizes,rotation,_,dc,sh), logs, opacity in (initial, refined):
         models.append(camera_model((xyz,sizes+logs.reshape(len(xyz),-1),rotation,opacity,dc,sh)))
-    width, height = 448, 252
+    width, height = views.size
     rows = ([], [])
-    with tempfile.TemporaryDirectory(prefix="hyperscape-refinement-check-") as scratch:
-        lib = compile_raster(scratch)
-        for i, camera in enumerate(cameras):
-            targets = source_images(lib,teacher,camera,(width,height),visibility)
-            if len(targets) != (1 if visibility is None else 2):
-                continue
-            row = []
-            for model in models:
-                data,ids,_ = refine_projection(model,camera,width,height)
-                order = distance_order(model[0],ids,camera)
-                params = np.zeros((len(ids),10),dtype="f4")
-                params[:,3] = model[3][ids]
-                scores = []
-                for geometry,values in ((data,params),(data[order],params[order])):
-                    out,_ = render_refined(lib,geometry,values,width,height)
-                    rgb = np.minimum(out[:,:,:3],1)
-                    for target in targets:
-                        error = np.mean((rgb-target)**2, axis=2)
-                        scores.extend((error.mean(), patch_error(error)))
-                row.append(scores)
-            rows[i >= split].append(row)
+    lib = conversion_raster()
+    for bucket, camera, targets in views.render(lib):
+        row = []
+        for model in models:
+            data,ids,_ = refine_projection(model,camera,width,height)
+            order = distance_order(model[0],ids,camera)
+            params = np.zeros((len(ids),10),dtype="f4")
+            params[:,3] = model[3][ids]
+            scores = []
+            for geometry,values in ((data,params),(data[order],params[order])):
+                out,_ = render_refined(lib,geometry,values,width,height)
+                rgb = np.minimum(out[:,:,:3],1)
+                for target in targets:
+                    error = np.mean((rgb-target)**2, axis=2)
+                    scores.extend((error.mean(), patch_error(error)))
+            row.append(scores)
+        rows[bucket].append(row)
     if not any(rows):
         return True
     before,after = mean_groups(rows)
