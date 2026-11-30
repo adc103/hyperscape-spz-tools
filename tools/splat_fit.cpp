@@ -153,9 +153,28 @@ extern "C" void raster_fit(int count,const ViewSplat* data,const int* ids,
                     const float d=u*dx+v*dy;
                     if(d>9)continue;
                     const float kernel=std::exp(-.5f*d),a=std::min(.999f,f.opacity*kernel);
-                    const float color[]={s.r,s.g,s.b};
                     if(a<1.f/255)continue;
                     float weight=0;
+#ifdef HYPERSCAPE_PACKED_RGB
+                    // Blend the RGB channels together. Keep the alpha update and
+                    // the order of the three gradient additions unchanged.
+                    const __m128 color = _mm_setr_ps(s.r, s.g, s.b, 0.f);
+                    const __m128 updated = _mm_add_ps(_mm_loadu_ps(p),
+                        _mm_mul_ps(_mm_set1_ps(trans*a),color));
+                    _mm_storeu_ps(p, updated);
+                    if (pass) {
+                        const __m128 residual = _mm_sub_ps(_mm_loadu_ps(out+k),_mm_loadu_ps(target+k));
+                        const __m128 loss = _mm_min_ps(
+                            _mm_max_ps(residual, _mm_set1_ps(-.08f)), _mm_set1_ps(.08f));
+                        const __m128 behind = _mm_div_ps(_mm_sub_ps(_mm_loadu_ps(out+k),updated),
+                            _mm_set1_ps(1-a));
+                        const __m128 contrast = _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(trans),color),behind);
+                        alignas(16) float derivatives[4];
+                        _mm_store_ps(derivatives,_mm_mul_ps(loss,contrast));
+                        for (int channel = 0; channel < 3; ++channel) weight += derivatives[channel];
+                    }
+#else
+                    const float color[]={s.r,s.g,s.b};
                     for(int channel=0;channel<3;channel++) {
                         p[channel]+=trans*a*color[channel];
                         if(pass) {
@@ -165,6 +184,7 @@ extern "C" void raster_fit(int count,const ViewSplat* data,const int* ids,
                             weight+=image_grad*(trans*color[channel]-(out[k+channel]-p[channel])/(1-a));
                         }
                     }
+#endif
                     p[3]*=1-a;
                     if(p[3]<.001f)tiles.covered(x,y);
                     if(pass) {
